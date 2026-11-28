@@ -19,14 +19,22 @@ End-to-end **Nextflow DSL2** digital pathology pipeline combining **SlideLab** z
 - **[UC San Diego M.S. Thesis Defense Slides (PDF)](https://github.com/colabbio/SlideLab/blob/v2.0/docs/thesis_presentation.pdf)** · **[Open in Google Slides](https://docs.google.com/presentation/d/1AZUdJUrf6N98_nFGE76qFn8rHJB9XNI0SPVWnQrF70k/present)** — Lorenzo Olmo Marchal (2025).
 - **[Researcher Guide](docs/RESEARCHER_GUIDE.md)** — Standalone HPC vs. ColabBio Kubernetes execution.
 
-## Quick Run
+## Quick Run (5-Minute Standalone Open-Science Quickstart)
+
+Run all scientific stages (`SLIDELAB_EXTRACT_BATCH` + `ABMIL_TRAIN`) standalone with zero institutional dependencies:
 
 ```bash
-# ColabBio Kubernetes Cluster
-kubectl apply -f pipelines/nextflow-runner-job.yaml
+# 1. Optional: Mount public TCGA-BRCA slides via MedVFS (https://github.com/colabbio/cb-vfs)
+medvfs serve --fuse --mount-point /tmp/medvfs-tcga -c vfs.yaml &
 
-# Local Multi-GPU Workstation (e.g. 4 NVIDIA GPUs)
+# 2. Run standalone Nextflow pipeline (no MLflow/Triton/OMERO required)
+bash scripts/quickstart_tcga.sh
+
+# 3. Local Multi-GPU Workstation (e.g. 4 NVIDIA GPUs)
 nextflow run main.nf -profile local_multigpu --num_gpus 4
+
+# 4. Full ColabBio Platform Mode (enables OMERO sync + MLflow + Triton hot-deploy)
+nextflow run main.nf -profile k8s --enable_platform_mlops true --enable_omero_sync true
 ```
 
 ## License

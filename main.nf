@@ -2,11 +2,15 @@
 
 nextflow.enable.dsl=2
 
-include { MLFLOW_REGISTER; TRITON_DEPLOY } from '../../cb-nextflow-modules/mlops.nf'
+include { MLFLOW_REGISTER; TRITON_DEPLOY } from './modules/platform_mlops.nf'
 
 // MedVFS Data Path - Mounted via Kubernetes PVC or Local/GCP Host
 params.vfs_mount = '/data/vfs'
 params.omero_host = 'colabbio-omero'
+params.enable_omero_sync = false
+params.enable_platform_mlops = false
+params.mlflow_tracking_uri = System.getenv("MLFLOW_TRACKING_URI") ?: 'http://localhost:5000'
+params.triton_endpoint = System.getenv("TRITON_SERVER_URL") ?: 'http://localhost:8000'
 params.device = (System.getenv("CUDA_VISIBLE_DEVICES") != null || file('/proc/driver/nvidia/version').exists()) ? 'cuda' : 'cpu'
 params.auto_backup = true
 params.data_lake_bucket = 'colabbio-data-lake-prevvy1'
@@ -97,8 +101,7 @@ if not os.path.exists(manifest_path) or os.path.getsize(manifest_path) == 0:
     for candidate in [
         '${vfs_dir}/clinical/cohort_real_brca.csv',
         '/data/vfs/clinical/cohort_real_brca.csv',
-        '/data/cohort_real_brca.csv',
-        '/home/jmolmo/colabbio/cohort_real_brca_gcp.csv'
+        '/data/cohort_real_brca.csv'
     ]:
         if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
             manifest_path = candidate
@@ -335,15 +338,17 @@ workflow {
     // Step 1: SlideLab Zero-Disk Preprocessing & Feature Extraction
     features_ch = SLIDELAB_EXTRACT_BATCH(vfs_channel, cohort_ch)
     
-    // Step 2: Persist QC & Preprocessing Metrics back to OMERO
-    WRITE_OMERO_ANNOTATIONS(features_ch.metrics)
+    // Step 2: Optional QC & Preprocessing Metrics Sync to OMERO
+    if (params.enable_omero_sync) {
+        WRITE_OMERO_ANNOTATIONS(features_ch.metrics)
+    }
     
     // Step 3: ABMIL Training
     train_ch = ABMIL_TRAIN(vfs_channel, features_ch.features)
     
-    // Step 4: MLflow Registration
-    mlflow_ch = MLFLOW_REGISTER('abmil_wsi_classifier', train_ch.weights)
-    
-    // Step 5: Triton Deployment
-    TRITON_DEPLOY(mlflow_ch.model_uri, "${params.vfs_mount}/triton_models")
+    // Steps 4 & 5: Optional ColabBio Platform MLOps (MLflow + Triton)
+    if (params.enable_platform_mlops) {
+        MLFLOW_REGISTER('abmil_wsi_classifier', train_ch.weights, train_ch.metrics, params.mlflow_tracking_uri)
+        TRITON_DEPLOY('abmil_wsi_classifier', train_ch.weights, "${params.vfs_mount}/triton_models", params.triton_endpoint)
+    }
 }
