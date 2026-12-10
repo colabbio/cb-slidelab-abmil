@@ -100,7 +100,11 @@ echo "ColabBio GPU VM Provisioning Complete!"
 EOF_STARTUP
 )
 
-# Launch Spot Instance in us-central1
+# Launch Spot Instance in us-central1 (use --metadata-from-file to avoid comma splitting)
+STARTUP_FILE=$(mktemp)
+trap 'rm -f "${STARTUP_FILE}"' EXIT
+printf '%s\n' "${STARTUP_SCRIPT}" > "${STARTUP_FILE}"
+
 gcloud compute instances create "${INSTANCE_NAME}" \
     --project="${CURRENT_PROJECT}" \
     --zone="${ZONE}" \
@@ -114,7 +118,7 @@ gcloud compute instances create "${INSTANCE_NAME}" \
     --boot-disk-size="${BOOT_DISK_SIZE}" \
     --boot-disk-type="pd-balanced" \
     --scopes="https://www.googleapis.com/auth/cloud-platform" \
-    --metadata="startup-script=${STARTUP_SCRIPT}" \
+    --metadata-from-file="startup-script=${STARTUP_FILE}" \
     --tags="colabbio-benchmark,http-server,https-server"
 
 echo ""
