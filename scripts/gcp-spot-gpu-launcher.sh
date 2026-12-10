@@ -12,6 +12,9 @@ ACCELERATOR_COUNT="${ACCELERATOR_COUNT:-1}"
 BOOT_DISK_SIZE="${BOOT_DISK_SIZE:-150GB}"
 IMAGE_FAMILY="${IMAGE_FAMILY:-ubuntu-2204-lts}"
 IMAGE_PROJECT="${IMAGE_PROJECT:-ubuntu-os-cloud}"
+TAILSCALE_AUTHKEY="${TAILSCALE_AUTHKEY:-}"
+K3S_JOIN_URL="${K3S_JOIN_URL:-}"
+K3S_TOKEN="${K3S_TOKEN:-}"
 
 echo "===================================================================="
 echo " Launching ColabBio Spot GPU VM (Docker + K3s) on GCP us-central1"
@@ -64,12 +67,29 @@ curl -s https://get.nextflow.io | bash
 mv nextflow /usr/local/bin/
 chmod +x /usr/local/bin/nextflow
 
-# 4. Install K3s with Docker support
-curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="--docker" sh - || true
-chmod 644 /etc/rancher/k3s/k3s.yaml || true
-export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
-echo "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> /root/.bashrc
-echo "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> /home/*/.bashrc || true
+# 4. Optional Tailscale mesh + K3s (join existing cluster as GPU worker, or standalone server)
+TS_IP=""
+if [ -n "${TAILSCALE_AUTHKEY}" ]; then
+    curl -fsSL https://tailscale.com/install.sh | sh
+    tailscale up --authkey="${TAILSCALE_AUTHKEY}" --hostname="${INSTANCE_NAME}" --accept-routes || true
+    TS_IP=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
+fi
+
+if [ -n "${K3S_JOIN_URL}" ] && [ -n "${K3S_TOKEN}" ]; then
+    K3S_NODE_IP_FLAG=""
+    if [ -n "${TS_IP}" ]; then
+        K3S_NODE_IP_FLAG="--node-ip=${TS_IP} --flannel-iface=tailscale0"
+    fi
+    curl -sfL https://get.k3s.io | K3S_URL="${K3S_JOIN_URL}" K3S_TOKEN="${K3S_TOKEN}" \
+        INSTALL_K3S_EXEC="agent --docker ${K3S_NODE_IP_FLAG} --node-label accelerator=${ACCELERATOR_TYPE} --node-taint nvidia.com/gpu=present:NoSchedule" \
+        sh - || true
+else
+    curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="--docker" sh - || true
+    chmod 644 /etc/rancher/k3s/k3s.yaml || true
+    export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+    echo "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> /root/.bashrc
+    echo "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> /home/*/.bashrc || true
+fi
 
 # 5. Prepare MedVFS mountpoint and pull MedVFS image
 mkdir -p /data/vfs /data/features /data/models
