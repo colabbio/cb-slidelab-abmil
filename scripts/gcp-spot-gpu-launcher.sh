@@ -38,7 +38,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 # Update system
 apt-get update
-apt-get install -y ca-certificates curl gnupg lsb-release build-essential git openjdk-17-jre-headless libopenslide-dev
+apt-get install -y ca-certificates curl gnupg lsb-release build-essential git openjdk-17-jre-headless libopenslide-dev fuse3 python3-pip
 
 # 1. Install Docker
 install -m 0755 -d /etc/apt/keyrings
@@ -70,6 +70,11 @@ chmod 644 /etc/rancher/k3s/k3s.yaml || true
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 echo "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> /root/.bashrc
 echo "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> /home/*/.bashrc || true
+
+# 5. Prepare MedVFS mountpoint and pull MedVFS image
+mkdir -p /data/vfs /data/features /data/models
+chmod -R 777 /data
+docker pull ghcr.io/colabbio/medvfs:latest || true
 
 echo "ColabBio GPU VM Provisioning Complete!"
 EOF_STARTUP
