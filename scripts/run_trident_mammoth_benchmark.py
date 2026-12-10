@@ -17,10 +17,15 @@ import subprocess
 import time
 
 
-def resolve_python_bin(project_dir: str) -> str:
-    wsi_mil_py = os.path.abspath(os.path.join(project_dir, "..", "WSI_MIL", ".venv", "bin", "python"))
-    if os.path.exists(wsi_mil_py):
-        return wsi_mil_py
+def resolve_python_bin(project_dir: str, override: str = "") -> str:
+    if override:
+        return override
+    for candidate in (
+        os.path.abspath(os.path.join(project_dir, "..", "WSI_MIL", ".venv", "bin", "python")),
+        os.path.expanduser("~/bench-venv/bin/python"),
+    ):
+        if os.path.exists(candidate):
+            return candidate
     return "python3"
 
 
@@ -36,6 +41,7 @@ def run_matrix_cell(
     mil_mode: str,
     work_root: str,
     python_bin: str,
+    device: str,
 ) -> dict:
     cell_name = f"{extractor}__{segmenter}__{encoder}__{mil_mode}"
     cell_work = os.path.join(work_root, cell_name)
@@ -63,6 +69,8 @@ def run_matrix_cell(
         mil_mode,
         "--python_bin",
         python_bin,
+        "--device",
+        device,
     ]
     start = time.time()
     proc = subprocess.run(cmd, cwd=project_dir, capture_output=True, text=True, check=False)
@@ -141,6 +149,8 @@ def main() -> None:
     parser.add_argument("--vfs-mount", default="/data/vfs")
     parser.add_argument("--output-dir", default="/tmp/cb_dual_benchmark")
     parser.add_argument("--work-root", default="/tmp/cb_dual_benchmark_work")
+    parser.add_argument("--python-bin", default="")
+    parser.add_argument("--device", default="cpu")
     parser.add_argument("--keep-work", action="store_true")
     args = parser.parse_args()
 
@@ -152,7 +162,7 @@ def main() -> None:
         ("trident", "hest", "conch_v1_5", "titan"),
     ]
 
-    python_bin = resolve_python_bin(args.project_dir)
+    python_bin = resolve_python_bin(args.project_dir, args.python_bin)
     rows = []
     for extractor, segmenter, encoder, mil_mode in matrix:
         print(f"==> Running benchmark cell: extractor={extractor}, segmenter={segmenter}, encoder={encoder}, mil_mode={mil_mode}")
@@ -168,6 +178,7 @@ def main() -> None:
             mil_mode=mil_mode,
             work_root=args.work_root,
             python_bin=python_bin,
+            device=args.device,
         )
         rows.append(row)
         print(f"    -> {row['status']} in {row['wall_seconds']}s")
