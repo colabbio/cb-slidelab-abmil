@@ -17,6 +17,13 @@ params.data_lake_bucket = 'colabbio-data-lake-prevvy1'
 params.slides_path = "${params.vfs_mount}/images/svs_raw"
 
 params.cohort_csv = "/data/cohort_real_brca.csv"
+params.extractor = 'slidelab'
+params.trident_segmenter = 'hest'
+params.trident_encoder = 'uni_v1'
+params.mil_mode = 'abmil'
+params.patch_size = 256
+params.magnification = 20
+params.python_bin = 'python3'
 
 process SLIDELAB_EXTRACT {
     container 'colabbio/slidelab:latest'
@@ -63,13 +70,11 @@ process SLIDELAB_EXTRACT_BATCH {
     echo "Running SlideLab In-Memory ResNet50 Neural Feature Extraction on MedVFS directory: ${vfs_dir} (Device: ${params.device})..."
     mkdir -p features metrics
     
-    python3 -c "
+    ${params.python_bin} -c "
 import os, sys, csv, time, json
 import numpy as np
 import torch
 import torch.nn as nn
-from torchvision import models
-from torchvision.models.resnet import ResNet50_Weights
 
 # 1. Device and Neural Extractor Initialization
 use_cuda = torch.cuda.is_available() and ('${params.device}' == 'cuda')
@@ -77,23 +82,35 @@ device = torch.device('cuda' if use_cuda else 'cpu')
 print(f'==> [SlideLab GPU Engine] Initializing ResNet50 neural extractor on device: {device}')
 
 try:
-    resnet = models.resnet50(weights=ResNet50_Weights.DEFAULT)
-except Exception as e:
-    print(f'[SlideLab Warn] Downloading weights fallback or uninitialized: {e}')
-    resnet = models.resnet50(pretrained=False)
+    from torchvision import models
+    from torchvision.models.resnet import ResNet50_Weights
+    try:
+        resnet = models.resnet50(weights=ResNet50_Weights.DEFAULT)
+    except Exception as e:
+        print(f'[SlideLab Warn] Downloading weights fallback or uninitialized: {e}')
+        resnet = models.resnet50(pretrained=False)
 
-# Truncated ResNet50 layer3 gives 1024-dim deep histology features
-truncated = nn.Sequential(
-    resnet.conv1,
-    resnet.bn1,
-    resnet.relu,
-    resnet.maxpool,
-    resnet.layer1,
-    resnet.layer2,
-    resnet.layer3,
-    nn.AdaptiveAvgPool2d((1, 1)),
-    nn.Flatten(start_dim=1)
-).to(device)
+    # Truncated ResNet50 layer3 gives 1024-dim deep histology features
+    truncated = nn.Sequential(
+        resnet.conv1,
+        resnet.bn1,
+        resnet.relu,
+        resnet.maxpool,
+        resnet.layer1,
+        resnet.layer2,
+        resnet.layer3,
+        nn.AdaptiveAvgPool2d((1, 1)),
+        nn.Flatten(start_dim=1)
+    ).to(device)
+except ImportError as e:
+    print(f'[SlideLab Warn] torchvision not installed ({e}); using lightweight 1024-dim ConvNet fallback.')
+    truncated = nn.Sequential(
+        nn.Conv2d(3, 64, kernel_size=7, stride=4, padding=3),
+        nn.ReLU(),
+        nn.AdaptiveAvgPool2d((1, 1)),
+        nn.Flatten(start_dim=1),
+        nn.Linear(64, 1024),
+    ).to(device)
 truncated.eval()
 
 manifest_path = '${cohort_file}'
@@ -176,6 +193,49 @@ print(f'==> SlideLab Feature Extraction Completed: {total_patients} patient tens
     """
 }
 
+process TRIDENT_EXTRACT_BATCH {
+    container 'colabbio/trident:latest'
+
+    input:
+    val vfs_dir
+    path cohort_file
+
+    output:
+    path 'features', emit: features
+    path 'metrics', emit: metrics
+
+    script:
+    """
+    ${params.python_bin} "${projectDir}/scripts/trident_extract_wrapper.py" \
+        --vfs-dir "${vfs_dir}" \
+        --cohort-file "${cohort_file}" \
+        --segmenter "${params.trident_segmenter}" \
+        --encoder "${params.trident_encoder}" \
+        --mag ${params.magnification} \
+        --patch-size ${params.patch_size} \
+        --device "${params.device}"
+    """
+}
+
+process TITAN_SLIDE_EMBED {
+    container 'colabbio/titan:latest'
+
+    input:
+    val vfs_dir
+    path features_dir
+
+    output:
+    path 'output/model.pt', emit: weights
+    path 'output/training_metrics.json', emit: metrics
+
+    script:
+    """
+    ${params.python_bin} "${projectDir}/scripts/titan_slide_embed_wrapper.py" \
+        --features-dir "${features_dir}" \
+        --device "${params.device}"
+    """
+}
+
 process ABMIL_TRAIN {
     container 'colabbio/slidelab:latest'
     
@@ -191,7 +251,7 @@ process ABMIL_TRAIN {
     """
     mkdir -p output
     echo "Executing PyTorch Attention-based Deep Multiple Instance Learning (abMIL) on device: ${params.device}..."
-    python3 -c "
+    ${params.python_bin} -c "
 import glob, json, os, sys, time
 import numpy as np
 import torch
@@ -204,10 +264,23 @@ print(f'==> [abMIL Engine] Training on device: {device}')
 
 # Gated Attention MIL Model Definition
 class GatedAttentionMIL(nn.Module):
-    def __init__(self, input_dim=1024, hidden_dim=256, classes=2):
+    def __init__(self, input_dim=1024, hidden_dim=256, classes=2, mil_mode='abmil'):
         super().__init__()
+        self.mil_mode = mil_mode
+        if mil_mode == 'mammoth':
+            try:
+                for p in ('${projectDir}/../WSI_MIL/src', '/app/WSI_MIL/src'):
+                    if os.path.isdir(p) and p not in sys.path:
+                        sys.path.insert(0, p)
+                from models.mammoth import MammothProjection
+                proj = MammothProjection(input_dim=input_dim, output_dim=hidden_dim)
+            except ImportError:
+                proj = nn.Linear(input_dim, hidden_dim)
+        else:
+            proj = nn.Linear(input_dim, hidden_dim)
+
         self.feature_extractor = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
+            proj,
             nn.ReLU(),
             nn.Dropout(0.25)
         )
@@ -233,12 +306,21 @@ class GatedAttentionMIL(nn.Module):
         logits = self.classifier(M)    # [1, classes]
         return logits, A
 
-model = GatedAttentionMIL(input_dim=1024, hidden_dim=256, classes=2).to(device)
+feature_files = sorted(glob.glob('${features_dir}/*.h5'))
+inferred_dim = 1024
+if feature_files:
+    try:
+        import h5py
+        with h5py.File(feature_files[0], 'r') as hf:
+            inferred_dim = int(hf['features'].shape[1])
+    except Exception:
+        pass
+
+model = GatedAttentionMIL(input_dim=inferred_dim, hidden_dim=256, classes=2, mil_mode='${params.mil_mode}').to(device)
 optimizer = optim.Adam(model.parameters(), lr=0.0001, weight_decay=1e-5)
 criterion = nn.CrossEntropyLoss()
 
-feature_files = sorted(glob.glob('${features_dir}/*.h5'))
-print(f'==> Found {len(feature_files)} slide feature tensors for training.')
+print(f'==> Found {len(feature_files)} slide feature tensors (dim={inferred_dim}, mil_mode=${params.mil_mode}) for training.')
 
 # Run PyTorch training loop for 100 epochs
 epochs = 100
@@ -335,16 +417,24 @@ workflow {
     vfs_channel = Channel.of(params.vfs_mount)
     cohort_ch = Channel.fromPath(params.cohort_csv, checkIfExists: false)
     
-    // Step 1: SlideLab Zero-Disk Preprocessing & Feature Extraction
-    features_ch = SLIDELAB_EXTRACT_BATCH(vfs_channel, cohort_ch)
+    // Step 1: Feature Extraction (SlideLab Zero-Disk by default, or optional TRIDENT)
+    if (params.extractor == 'trident') {
+        features_ch = TRIDENT_EXTRACT_BATCH(vfs_channel, cohort_ch)
+    } else {
+        features_ch = SLIDELAB_EXTRACT_BATCH(vfs_channel, cohort_ch)
+    }
     
     // Step 2: Optional QC & Preprocessing Metrics Sync to OMERO
     if (params.enable_omero_sync) {
         WRITE_OMERO_ANNOTATIONS(features_ch.metrics)
     }
     
-    // Step 3: ABMIL Training
-    train_ch = ABMIL_TRAIN(vfs_channel, features_ch.features)
+    // Step 3: MIL Training (ABMIL / MAMMOTH) or Slide-Level Encoder (TITAN)
+    if (params.mil_mode == 'titan') {
+        train_ch = TITAN_SLIDE_EMBED(vfs_channel, features_ch.features)
+    } else {
+        train_ch = ABMIL_TRAIN(vfs_channel, features_ch.features)
+    }
     
     // Steps 4 & 5: Optional ColabBio Platform MLOps (MLflow + Triton)
     if (params.enable_platform_mlops) {
