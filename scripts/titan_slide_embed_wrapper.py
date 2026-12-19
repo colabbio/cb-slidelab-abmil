@@ -37,6 +37,7 @@ def main() -> None:
     parser.add_argument("--features-dir", required=True)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--patch-size-lv0", type=int, default=512)
+    parser.add_argument("--titan-alignment-adapter", default="")
     args = parser.parse_args()
 
     os.makedirs("output", exist_ok=True)
@@ -69,6 +70,12 @@ def main() -> None:
             if h5py is not None:
                 try:
                     with h5py.File(feat_path, "r") as hf:
+                        enc = hf.attrs.get("encoder")
+                        if enc is not None and str(enc) != "conch_v1_5" and not args.titan_alignment_adapter:
+                            raise ValueError(
+                                f"TITAN latent-space mismatch in {feat_path}: found encoder='{enc}', "
+                                "expected 'conch_v1_5' (or provide --titan-alignment-adapter)."
+                            )
                         feats_np = hf["features"][:]
                         if "coords" in hf:
                             coords_np = hf["coords"][:]

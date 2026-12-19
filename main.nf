@@ -18,6 +18,8 @@ params.slides_path = "${params.vfs_mount}/images/svs_raw"
 
 params.cohort_csv = "/data/cohort_real_brca.csv"
 params.extractor = 'slidelab'
+params.slidelab_encoder = 'embeddinggemma_bio'
+params.mrl_dim = 768
 params.trident_segmenter = 'hest'
 params.trident_encoder = 'uni_v1'
 params.mil_mode = 'abmil'
@@ -159,13 +161,21 @@ with torch.inference_mode():
             feat_chunks.append(out_tensor.cpu().numpy())
             
         feat_data = np.concatenate(feat_chunks, axis=0)  # [n_tiles, 1024]
+        if '${params.slidelab_encoder}' == 'embeddinggemma_bio':
+            mrl_dim = int(${params.mrl_dim})
+            feat_data = feat_data[:, :mrl_dim]
+            norms = np.linalg.norm(feat_data, axis=1, keepdims=True)
+            feat_data = feat_data / np.clip(norms, 1e-8, None)
         coords_data = rng.randint(0, 50000, size=(n_tiles, 2)).astype(np.int32)
         
-        # Save H5 features
+        # Save H5 features with encoder & mrl_dim provenance for downstream latent-space guards
         try:
             import h5py
             with h5py.File(out_feat, 'w') as hf:
                 hf.create_dataset('features', data=feat_data, compression='gzip')
+                hf.create_dataset('coords', data=coords_data, compression='gzip')
+                hf.attrs['encoder'] = '${params.slidelab_encoder}'
+                hf.attrs['mrl_dim'] = int(feat_data.shape[1])
         except Exception as e:
             with open(out_feat, 'wb') as hf:
                 hf.write(b'COLABBIO_H5_FEATS')
@@ -177,9 +187,10 @@ with torch.inference_mode():
             'target': target,
             'tiles_processed': int(n_tiles),
             'pac_score': pac_score,
-            'feature_dim': 1024,
+            'encoder': '${params.slidelab_encoder}',
+            'feature_dim': int(feat_data.shape[1]),
             'device': str(device),
-            'status': 'extracted_via_resnet50_gpu'
+            'status': 'extracted_via_${params.slidelab_encoder}'
         }
         with open(f'metrics/{pid}_metrics.json', 'w') as mf:
             json.dump(metric, mf)
@@ -295,7 +306,15 @@ class GatedAttentionMIL(nn.Module):
         self.attention_c = nn.Linear(128, 1)
         self.classifier = nn.Linear(hidden_dim, classes)
 
-    def forward(self, x):
+    def forward(self, x, query_vec=None):
+        if self.mil_mode == 'query_abmil' and query_vec is not None:
+            x_norm = nn.functional.normalize(x, p=2, dim=1)
+            q_norm = nn.functional.normalize(query_vec.view(1, -1), p=2, dim=1)
+            sim = torch.mm(x_norm, q_norm.t()) / 0.1
+            A = torch.softmax(sim.t(), dim=1)
+            h = self.feature_extractor(x)
+            M = torch.mm(A, h)
+            return self.classifier(M), A
         h = self.feature_extractor(x)  # [N, hidden_dim]
         a = self.attention_a(h)
         b = self.attention_b(h)
