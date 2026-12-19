@@ -26,6 +26,33 @@ def query_abmil_attention(patch_feats: np.ndarray, query_vec: np.ndarray, tau: f
     return exp / np.sum(exp)
 
 
+def export_topk_highlight_roi_cloudevent(
+    slide_id: str,
+    coords: np.ndarray,
+    attn: np.ndarray,
+    top_k: int = 3,
+    patch_size: int = 256,
+) -> dict:
+    """Build colabbio.viewer.highlight_roi CloudEvent payload for top-K attended patches."""
+    top_idx = np.argsort(attn)[::-1][:top_k]
+    rois = [
+        {
+            "x": int(coords[i, 0]),
+            "y": int(coords[i, 1]),
+            "width": patch_size,
+            "height": patch_size,
+            "score": float(attn[i]),
+        }
+        for i in top_idx
+    ]
+    return {
+        "specversion": "1.0",
+        "type": "colabbio.viewer.highlight_roi",
+        "source": "cb-slidelab-abmil/query_abmil",
+        "data": {"slideId": slide_id, "rois": rois},
+    }
+
+
 def test_embeddinggemma_mrl_and_guards() -> None:
     rng = np.random.default_rng(42)
     raw = rng.normal(size=(8, 768)).astype(np.float32)
@@ -45,6 +72,13 @@ def test_embeddinggemma_mrl_and_guards() -> None:
     attn = query_abmil_attention(v256, q)
     assert attn.shape == (8,)
     assert np.isclose(np.sum(attn), 1.0, atol=1e-5)
+
+    coords = rng.integers(0, 50000, size=(8, 2))
+    event = export_topk_highlight_roi_cloudevent("TCGA-PRAD-001", coords, attn, top_k=3)
+    assert event["type"] == "colabbio.viewer.highlight_roi"
+    assert len(event["data"]["rois"]) == 3
+    scores = [r["score"] for r in event["data"]["rois"]]
+    assert scores == sorted(scores, reverse=True)
     print("SLIDELAB_EMBEDDINGGEMMA_TESTS_OK")
 
 

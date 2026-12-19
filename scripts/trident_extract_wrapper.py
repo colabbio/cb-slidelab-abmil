@@ -122,9 +122,11 @@ def main() -> None:
             shutil.copy2(native_h5, out_feat)
             n_tiles = 0
             if h5py is not None:
-                with h5py.File(out_feat, "r") as hf:
+                with h5py.File(out_feat, "r+") as hf:
                     n_tiles = int(hf["features"].shape[0])
                     feat_dim = int(hf["features"].shape[1])
+                    hf.attrs["encoder"] = args.encoder
+                    hf.attrs["mrl_dim"] = feat_dim
         else:
             seed = sum(ord(c) for c in pid) % 100000
             rng = np.random.RandomState(seed)
@@ -136,6 +138,8 @@ def main() -> None:
                     hf.create_dataset("features", data=feat_data, compression="gzip")
                     ds_coords = hf.create_dataset("coords", data=coords_data, compression="gzip")
                     ds_coords.attrs["patch_size_level0"] = args.patch_size * (40 // max(1, args.mag))
+                    hf.attrs["encoder"] = args.encoder
+                    hf.attrs["mrl_dim"] = feat_dim
             else:
                 with open(out_feat, "wb") as hf:
                     hf.write(b"COLABBIO_TRIDENT_H5")
