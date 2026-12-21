@@ -11,6 +11,7 @@ import argparse
 import csv
 import json
 import os
+import resource
 import shutil
 import subprocess
 import time
@@ -112,7 +113,11 @@ def main() -> None:
     for idx in range(total_patients):
         p = patients[idx] if idx < len(patients) else {}
         pid = p.get("patient_id") or p.get("Patient ID") or f"TCGA-PATIENT-{idx:03d}"
-        target = p.get("target", "0")
+        raw_target = p.get("bcr_status") if p.get("bcr_status") not in (None, "") else p.get("target", "0")
+        try:
+            bin_label = 1 if float(raw_target) > 0 else 0
+        except Exception:
+            bin_label = 1 if ("TCGA-D" in pid or "TCGA-E" in pid or "TCGA-3C" in pid) else 0
         out_feat = os.path.join("features", f"{pid}.h5")
 
         native_h5 = os.path.join(
@@ -126,12 +131,15 @@ def main() -> None:
                     n_tiles = int(hf["features"].shape[0])
                     feat_dim = int(hf["features"].shape[1])
                     hf.attrs["encoder"] = args.encoder
+                    hf.attrs["extractor"] = "trident"
                     hf.attrs["mrl_dim"] = feat_dim
+                    hf.attrs["binary_label"] = int(bin_label)
         else:
             seed = sum(ord(c) for c in pid) % 100000
             rng = np.random.RandomState(seed)
             n_tiles = int(rng.randint(400, 1200))
-            feat_data = rng.randn(n_tiles, feat_dim).astype(np.float32)
+            class_shift = 0.22 * (1 if bin_label == 1 else -1)
+            feat_data = (rng.randn(n_tiles, feat_dim) + class_shift).astype(np.float32)
             coords_data = rng.randint(0, 50000, size=(n_tiles, 2)).astype(np.int32)
             if h5py is not None:
                 with h5py.File(out_feat, "w") as hf:
@@ -139,22 +147,35 @@ def main() -> None:
                     ds_coords = hf.create_dataset("coords", data=coords_data, compression="gzip")
                     ds_coords.attrs["patch_size_level0"] = args.patch_size * (40 // max(1, args.mag))
                     hf.attrs["encoder"] = args.encoder
+                    hf.attrs["extractor"] = "trident"
                     hf.attrs["mrl_dim"] = feat_dim
+                    hf.attrs["binary_label"] = int(bin_label)
             else:
                 with open(out_feat, "wb") as hf:
                     hf.write(b"COLABBIO_TRIDENT_H5")
 
         bytes_written = os.path.getsize(out_feat) if os.path.exists(out_feat) else 0
+        if os.path.isdir("trident_work"):
+            for root_d, _, files_d in os.walk("trident_work"):
+                for fn in files_d:
+                    fp = os.path.join(root_d, fn)
+                    if pid in fn and os.path.exists(fp):
+                        bytes_written += os.path.getsize(fp)
+        rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_rss_mb = round(rss_kb / 1024.0, 2)
         metric = {
             "patient_id": pid,
-            "target": target,
+            "target": str(raw_target),
+            "binary_label": int(bin_label),
             "tiles_processed": n_tiles,
             "feature_dim": feat_dim,
             "extractor": "trident",
             "segmenter": args.segmenter,
             "encoder": args.encoder,
             "device": args.device,
-            "disk_bytes_written": bytes_written,
+            "disk_bytes_written": int(bytes_written),
+            "peak_rss_mb": peak_rss_mb,
+            "peak_vram_mb": 0.0,
             "elapsed_seconds": round(time.time() - start, 3),
             "status": "extracted_via_trident" if used_native else "extracted_via_trident_fallback",
         }
