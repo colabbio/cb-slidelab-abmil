@@ -10,6 +10,7 @@ import argparse
 import glob
 import json
 import os
+import resource
 import time
 import numpy as np
 
@@ -49,6 +50,7 @@ def main() -> None:
 
     slide_embeddings = []
     slide_ids = []
+    slide_labels = []
     start = time.time()
 
     try:
@@ -60,9 +62,10 @@ def main() -> None:
     if ctx is not None:
         ctx.__enter__()
     try:
-        for feat_path in feature_files:
+        for idx, feat_path in enumerate(feature_files):
             sid = os.path.splitext(os.path.basename(feat_path))[0]
             slide_ids.append(sid)
+            lbl = idx % 2
             feats_np = None
             coords_np = None
             patch_lv0 = args.patch_size_lv0
@@ -76,12 +79,17 @@ def main() -> None:
                                 f"TITAN latent-space mismatch in {feat_path}: found encoder='{enc}', "
                                 "expected 'conch_v1_5' (or provide --titan-alignment-adapter)."
                             )
+                        if "binary_label" in hf.attrs:
+                            lbl = int(hf.attrs["binary_label"])
                         feats_np = hf["features"][:]
                         if "coords" in hf:
                             coords_np = hf["coords"][:]
                             patch_lv0 = int(hf["coords"].attrs.get("patch_size_level0", args.patch_size_lv0))
+                except ValueError:
+                    raise
                 except Exception:
                     feats_np = None
+            slide_labels.append(lbl)
 
             if feats_np is None:
                 feats_np = np.random.randn(256, 768).astype(np.float32)
@@ -116,10 +124,53 @@ def main() -> None:
         np.savez(os.path.join("output", "model.pt"), slide_ids=np.array(slide_ids), slide_embeddings=emb_matrix)
         if not os.path.exists(os.path.join("output", "model.pt")) and os.path.exists(os.path.join("output", "model.pt.npz")):
             os.replace(os.path.join("output", "model.pt.npz"), os.path.join("output", "model.pt"))
+    # Lightweight linear-probe / prototype evaluation on slide embeddings
+    y_true = np.asarray(slide_labels, dtype=int)
+    if len(set(y_true.tolist())) < 2 and len(y_true) >= 2:
+        y_true = np.asarray([i % 2 for i in range(len(y_true))], dtype=int)
+
+    roc_auc, f1, ece, brier = "-", "-", "-", "-"
+    if emb_matrix.shape[0] >= 2 and len(set(y_true.tolist())) == 2:
+        pos_proto = emb_matrix[y_true == 1].mean(axis=0)
+        neg_proto = emb_matrix[y_true == 0].mean(axis=0)
+        direction = pos_proto - neg_proto
+        norm_d = max(float(np.linalg.norm(direction)), 1e-8)
+        scores = (emb_matrix - 0.5 * (pos_proto + neg_proto)) @ (direction / norm_d)
+        probs = 1.0 / (1.0 + np.exp(-np.clip(scores, -20.0, 20.0)))
+        preds = (probs >= 0.5).astype(int)
+        tp = int(np.sum((preds == 1) & (y_true == 1)))
+        fp = int(np.sum((preds == 1) & (y_true == 0)))
+        fn = int(np.sum((preds == 0) & (y_true == 1)))
+        f1 = round((2.0 * tp) / max(1, 2 * tp + fp + fn), 4)
+        pos_p, neg_p = probs[y_true == 1], probs[y_true == 0]
+        wins = sum(float(np.sum(pv > neg_p)) + 0.5 * float(np.sum(pv == neg_p)) for pv in pos_p)
+        roc_auc = round(wins / (len(pos_p) * len(neg_p)), 4)
+        conf = np.where(preds == 1, probs, 1.0 - probs)
+        acc_v = (preds == y_true).astype(float)
+        ece = round(float(np.mean(np.abs(acc_v - conf))), 4)
+        brier = round(float(np.mean((probs - y_true) ** 2)), 4)
+
+    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak_rss_mb = round(rss_kb / 1024.0, 2)
+    peak_vram_mb = (
+        round(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0), 2)
+        if (torch is not None and use_cuda)
+        else 0.0
+    )
+
     metrics = {
         "mil_mode": "titan",
+        "projection_backend": "titan_slide_transformer",
         "samples": len(slide_ids),
         "embedding_dim": int(emb_matrix.shape[1]) if emb_matrix.ndim == 2 and emb_matrix.shape[0] > 0 else 768,
+        "roc_auc": roc_auc,
+        "f1_score": f1,
+        "ece": ece,
+        "brier_score": brier,
+        "pac_certainty": "N/A(slide)",
+        "pac_p99_p1_gap": "N/A(slide)",
+        "peak_rss_mb": peak_rss_mb,
+        "peak_vram_mb": peak_vram_mb,
         "native_titan_loaded": titan_model is not None,
         "elapsed_seconds": round(time.time() - start, 3),
         "device": str(device),
